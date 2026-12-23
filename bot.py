@@ -16,8 +16,9 @@ from dotenv import load_dotenv
 from languages import LANG_INFO, MENU_LANGUAGES, lang_for_locale
 from translator import TranslationError, translate
 
-load_dotenv()
-TOKEN = os.getenv("DISCORD_TOKEN")
+# 실행 위치와 상관없이 bot.py 와 같은 폴더의 .env 를 읽는다
+load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
+TOKEN = (os.getenv("DISCORD_TOKEN") or "").strip().strip('"').strip("'")
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("translator")
