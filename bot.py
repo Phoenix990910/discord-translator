@@ -189,7 +189,6 @@ async def on_message(message: discord.Message):
     view = discord.ui.View(timeout=None)
     view.add_item(
         discord.ui.Button(
-            label="번역",
             emoji="🌐",
             style=discord.ButtonStyle.secondary,
             custom_id=f"{BUTTON_PREFIX}:{message.id}",
