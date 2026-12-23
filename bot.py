@@ -15,7 +15,7 @@ from discord import app_commands
 from dotenv import load_dotenv
 
 from languages import LANG_INFO, MENU_LANGUAGES, lang_for_locale
-from translator import TranslationError, translate
+from translator import TranslationError, keep_warm, make_session, translate
 
 # 실행 위치와 상관없이 bot.py 와 같은 폴더의 .env 를 읽는다 (실행 위치의 .env 도 확인)
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -59,12 +59,15 @@ class TranslatorBot(discord.Client):
         self.tree = app_commands.CommandTree(self)
 
     async def setup_hook(self):
-        self.session = aiohttp.ClientSession()
+        self.session = make_session()
+        self._warm_task = asyncio.create_task(keep_warm(self.session))
         self.tree.add_command(app_commands.ContextMenu(name="번역", callback=translate_menu))
         synced = await self.tree.sync()
         log.info("명령어 %d개 등록됨", len(synced))
 
     async def close(self):
+        if hasattr(self, "_warm_task"):
+            self._warm_task.cancel()
         if hasattr(self, "session"):
             await self.session.close()
         await super().close()

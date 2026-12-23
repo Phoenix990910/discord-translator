@@ -1,5 +1,6 @@
 """무료 번역 엔진: Google(키 없음) 우선, 막히거나 느리면 MyMemory로 대체."""
 
+import asyncio
 import logging
 import time
 
@@ -17,6 +18,26 @@ MYMEMORY_URL = "https://api.mymemory.translated.net/get"
 MYMEMORY_TIMEOUT = 10
 MYMEMORY_MAX_BYTES = 480  # MyMemory는 요청 하나에 500바이트까지 허용
 MYMEMORY_CODES = {"iw": "he", "no": "nb"}  # Google 코드와 다른 것만
+
+
+KEEP_WARM_SECONDS = 30  # 이 간격으로 구글에 아주 작은 요청을 보내 연결을 열어 둔다
+
+
+def make_session() -> aiohttp.ClientSession:
+    """연결과 DNS 결과를 오래 재사용하는 세션 (매번 새로 연결하면 1초쯤 더 걸림)."""
+    connector = aiohttp.TCPConnector(keepalive_timeout=120, ttl_dns_cache=600)
+    return aiohttp.ClientSession(connector=connector)
+
+
+async def keep_warm(session: aiohttp.ClientSession):
+    """구글과의 연결이 끊겨서 다음 번역이 느려지지 않도록 주기적으로 연결을 사용한다."""
+    while not session.closed:
+        if time.monotonic() >= _google_blocked_until:
+            try:
+                await _google(session, "hi", "ko")
+            except Exception:
+                pass
+        await asyncio.sleep(KEEP_WARM_SECONDS)
 
 
 class TranslationError(Exception):
