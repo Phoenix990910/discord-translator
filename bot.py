@@ -153,7 +153,6 @@ def _build_embed(message: discord.Message, translated: str, lang: str) -> discor
     name, flag = LANG_INFO[lang]
     embed = discord.Embed(description=translated[:EMBED_LIMIT], color=0x5865F2)
     embed.set_author(name=message.author.display_name, icon_url=message.author.display_avatar.url)
-    embed.add_field(name="원문", value=f"[메시지로 이동]({message.jump_url})")
     embed.set_footer(text=f"{flag} {name}")
     return embed
 
