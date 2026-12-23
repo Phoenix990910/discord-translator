@@ -16,9 +16,17 @@ from dotenv import load_dotenv
 from languages import LANG_INFO, MENU_LANGUAGES, lang_for_locale
 from translator import TranslationError, translate
 
-# 실행 위치와 상관없이 bot.py 와 같은 폴더의 .env 를 읽는다
-load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
-TOKEN = (os.getenv("DISCORD_TOKEN") or "").strip().strip('"').strip("'")
+# 실행 위치와 상관없이 bot.py 와 같은 폴더의 .env 를 읽는다 (실행 위치의 .env 도 확인)
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+ENV_PATH = os.path.join(BASE_DIR, ".env")
+load_dotenv(ENV_PATH)
+load_dotenv(os.path.join(os.getcwd(), ".env"))
+
+TOKEN_NAMES = ("DISCORD_TOKEN", "TOKEN", "BOT_TOKEN", "DISCORD_BOT_TOKEN")
+TOKEN = next(
+    (v.strip().strip('"').strip("'") for v in (os.getenv(n) for n in TOKEN_NAMES) if v and v.strip()),
+    "",
+)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("translator")
@@ -33,6 +41,10 @@ ERROR_TEXT = "⚠️ 번역 서비스에 연결하지 못했어요. 잠시 후 �
 # 같은 메시지·언어 번역 결과를 재사용해서 무료 번역 한도를 아낀다
 _cache: OrderedDict[tuple[int, str], str] = OrderedDict()
 _CACHE_LIMIT = 2000
+
+# 버튼을 달 때 원문을 저장해 두고, 버튼을 누르면 디스코드에 다시 요청하지 않고 바로 쓴다
+_originals: OrderedDict[int, discord.Message] = OrderedDict()
+_ORIGINALS_LIMIT = 5000
 
 
 class TranslatorBot(discord.Client):
@@ -134,6 +146,16 @@ async def _send_private_translation(interaction: discord.Interaction, message: d
         await interaction.response.send_message("번역할 글자가 없는 메시지예요.", ephemeral=True)
         return
 
+    # 이미 번역해 둔 결과가 있으면 "생각 중" 없이 바로 보여준다
+    cached = _cache.get((message.id, lang))
+    if cached is not None:
+        await interaction.response.send_message(
+            embed=_build_embed(message, cached, lang),
+            view=LanguageView(message, text, lang),
+            ephemeral=True,
+        )
+        return
+
     await interaction.response.defer(ephemeral=True, thinking=True)
     try:
         translated = await _translate_cached(message.id, text, lang)
@@ -160,6 +182,10 @@ async def on_message(message: discord.Message):
     if not any(ch.isalpha() for ch in _message_text(message)):
         return
 
+    _originals[message.id] = message
+    if len(_originals) > _ORIGINALS_LIMIT:
+        _originals.popitem(last=False)
+
     view = discord.ui.View(timeout=None)
     view.add_item(
         discord.ui.Button(
@@ -178,6 +204,18 @@ async def on_message(message: discord.Message):
 
 
 @client.event
+async def on_raw_message_edit(payload: discord.RawMessageUpdateEvent):
+    # 원문이 수정되면 예전 번역을 버린다
+    for key in [k for k in _cache if k[0] == payload.message_id]:
+        del _cache[key]
+
+
+@client.event
+async def on_raw_message_delete(payload: discord.RawMessageDeleteEvent):
+    _originals.pop(payload.message_id, None)
+
+
+@client.event
 async def on_interaction(interaction: discord.Interaction):
     # 버튼의 custom_id에 원문 메시지 id가 들어 있어서, 봇을 재시작해도 예전 버튼이 계속 작동한다
     if interaction.type != discord.InteractionType.component:
@@ -187,11 +225,14 @@ async def on_interaction(interaction: discord.Interaction):
     if len(parts) != 2 or parts[0] != BUTTON_PREFIX or not parts[1].isdigit():
         return
 
-    try:
-        message = await interaction.channel.fetch_message(int(parts[1]))
-    except discord.NotFound:
-        await interaction.response.send_message("원문 메시지가 삭제됐어요.", ephemeral=True)
-        return
+    message_id = int(parts[1])
+    message = _originals.get(message_id)
+    if message is None:  # 봇 재시작 전 메시지 등 저장해 둔 게 없으면 디스코드에서 가져온다
+        try:
+            message = await interaction.channel.fetch_message(message_id)
+        except discord.NotFound:
+            await interaction.response.send_message("원문 메시지가 삭제됐어요.", ephemeral=True)
+            return
     await _send_private_translation(interaction, message, lang_for_locale(str(interaction.locale)))
 
 
@@ -206,7 +247,28 @@ async def on_ready():
     log.info("로그인: %s (id=%s)", client.user, client.user.id)
 
 
+def _explain_missing_token():
+    """토큰을 못 찾았을 때 원인을 찾기 쉽도록 상황을 출력한다 (토큰 값은 출력하지 않음)."""
+    print("=" * 60)
+    print("토큰(DISCORD_TOKEN)을 찾지 못했어요.")
+    print("bot.py 위치  :", BASE_DIR)
+    print("실행 위치    :", os.getcwd())
+    print(".env 찾은 곳 :", ENV_PATH, "→", "있음" if os.path.exists(ENV_PATH) else "없음")
+    try:
+        print("bot.py 폴더 파일:", sorted(os.listdir(BASE_DIR)))
+    except OSError:
+        pass
+    if os.path.exists(ENV_PATH):
+        with open(ENV_PATH, encoding="utf-8-sig", errors="replace") as f:
+            names = [line.split("=", 1)[0].strip() for line in f if "=" in line]
+        print(".env 안의 변수 이름:", names or "(없음 — 'DISCORD_TOKEN=토큰' 형식인지 확인)")
+    token_like = [k for k in os.environ if "TOKEN" in k.upper()]
+    print("TOKEN이 들어간 환경변수 이름:", token_like or "(없음)")
+    print("=" * 60)
+
+
 if __name__ == "__main__":
     if not TOKEN:
-        raise SystemExit(".env 파일에 DISCORD_TOKEN 을 설정하세요.")
+        _explain_missing_token()
+        raise SystemExit(".env 파일이나 환경변수에 DISCORD_TOKEN 을 설정하세요.")
     client.run(TOKEN, log_handler=None)
