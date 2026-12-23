@@ -4,6 +4,7 @@
 - 메시지 우클릭 → 앱 → 번역 → 내 디스코드 언어로 번역 (나에게만 보임)
 """
 
+import asyncio
 import logging
 import os
 from collections import OrderedDict
@@ -35,6 +36,7 @@ MAX_INPUT = 4900  # Google 번역 1회 요청 한도(5000자)보다 약간 작�
 EMBED_LIMIT = 4096
 VIEW_TIMEOUT = 14 * 60  # 상호작용 토큰은 15분 동안만 유효
 BUTTON_PREFIX = "tr"
+QUICK_REPLY_SECONDS = 2.2  # 이 시간 안에 번역이 끝나면 "생각 중" 없이 바로 보낸다
 
 ERROR_TEXT = "⚠️ 번역 서비스에 연결하지 못했어요. 잠시 후 다시 시도해 주세요."
 
@@ -121,22 +123,50 @@ class LanguageSelect(discord.ui.Select):
 
     async def callback(self, interaction: discord.Interaction):
         lang = self.values[0]
-        await interaction.response.defer()
-        try:
-            translated = await _translate_cached(self.message.id, self.text, lang)
-        except TranslationError as e:
-            log.error("번역 실패: %s", e)
-            await interaction.followup.send(ERROR_TEXT, ephemeral=True)
-            return
         for option in self.options:
             option.default = option.value == lang
-        await interaction.edit_original_response(embed=_build_embed(self.message, translated, lang), view=self.view)
+        try:
+            result, slow = await _translate_fast(interaction, self.message.id, self.text, lang)
+            if slow:
+                await interaction.response.defer()
+                result = await result
+        except TranslationError as e:
+            log.error("번역 실패: %s", e)
+            if interaction.response.is_done():
+                await interaction.followup.send(ERROR_TEXT, ephemeral=True)
+            else:
+                await interaction.response.send_message(ERROR_TEXT, ephemeral=True)
+            return
+
+        embed = _build_embed(self.message, result, lang)
+        if slow:
+            await interaction.edit_original_response(embed=embed, view=self.view)
+        else:
+            await interaction.response.edit_message(embed=embed, view=self.view)
+        _log_latency(interaction, lang, slow)
 
 
 class LanguageView(discord.ui.View):
     def __init__(self, message: discord.Message, text: str, current: str):
         super().__init__(timeout=VIEW_TIMEOUT)
         self.add_item(LanguageSelect(message, text, current))
+
+
+async def _translate_fast(interaction: discord.Interaction, message_id: int, text: str, lang: str):
+    """번역을 먼저 시도하고, 빨리 끝나면 (결과, False) / 오래 걸려 "생각 중"을 띄웠으면 (결과, True)."""
+    task = asyncio.ensure_future(_translate_cached(message_id, text, lang))
+    # 디스코드는 3초 안에 응답해야 하므로, 그 전에 끝나면 결과를 한 번에 보낸다
+    remaining = QUICK_REPLY_SECONDS - (discord.utils.utcnow() - interaction.created_at).total_seconds()
+    try:
+        return await asyncio.wait_for(asyncio.shield(task), timeout=max(remaining, 0.1)), False
+    except asyncio.TimeoutError:
+        pass
+    return task, True
+
+
+def _log_latency(interaction: discord.Interaction, lang: str, deferred: bool):
+    took = (discord.utils.utcnow() - interaction.created_at).total_seconds()
+    log.info("버튼 클릭 → 번역 표시 %.2f초 (%s%s)", took, lang, ", 생각 중 표시됨" if deferred else "")
 
 
 async def _send_private_translation(interaction: discord.Interaction, message: discord.Message, lang: str):
@@ -146,29 +176,25 @@ async def _send_private_translation(interaction: discord.Interaction, message: d
         await interaction.response.send_message("번역할 글자가 없는 메시지예요.", ephemeral=True)
         return
 
-    # 이미 번역해 둔 결과가 있으면 "생각 중" 없이 바로 보여준다
-    cached = _cache.get((message.id, lang))
-    if cached is not None:
-        await interaction.response.send_message(
-            embed=_build_embed(message, cached, lang),
-            view=LanguageView(message, text, lang),
-            ephemeral=True,
-        )
-        return
-
-    await interaction.response.defer(ephemeral=True, thinking=True)
     try:
-        translated = await _translate_cached(message.id, text, lang)
+        result, slow = await _translate_fast(interaction, message.id, text, lang)
+        if slow:
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            result = await result
     except TranslationError as e:
         log.error("번역 실패: %s", e)
-        await interaction.followup.send(ERROR_TEXT, ephemeral=True)
+        if interaction.response.is_done():
+            await interaction.followup.send(ERROR_TEXT, ephemeral=True)
+        else:
+            await interaction.response.send_message(ERROR_TEXT, ephemeral=True)
         return
 
-    await interaction.followup.send(
-        embed=_build_embed(message, translated, lang),
-        view=LanguageView(message, text, lang),
-        ephemeral=True,
-    )
+    kwargs = dict(embed=_build_embed(message, result, lang), view=LanguageView(message, text, lang), ephemeral=True)
+    if slow:
+        await interaction.followup.send(**kwargs)
+    else:
+        await interaction.response.send_message(**kwargs)
+    _log_latency(interaction, lang, slow)
 
 
 # ── 모든 채팅 아래에 🌐 번역 버튼 ──────────────────────────────
