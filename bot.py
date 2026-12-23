@@ -5,6 +5,7 @@
 """
 
 import asyncio
+import json
 import logging
 import os
 from collections import OrderedDict
@@ -76,6 +77,53 @@ class TranslatorBot(discord.Client):
 client = TranslatorBot()
 
 
+# ── 사용자별 기본 번역 언어 ──────────────────────────────────
+# 번역 아래 메뉴에서 언어를 고르면 그 사람의 기본 언어로 기억한다 (봇을 재시작해도 유지)
+
+PREFS_PATH = os.path.join(BASE_DIR, "user_languages.json")
+
+
+def _load_prefs() -> dict[str, str]:
+    try:
+        with open(PREFS_PATH, encoding="utf-8") as f:
+            data = json.load(f)
+        return {k: v for k, v in data.items() if v in LANG_INFO}
+    except FileNotFoundError:
+        return {}
+    except Exception:
+        log.exception("기본 언어 파일을 읽지 못함 → 빈 설정으로 시작")
+        return {}
+
+
+_prefs: dict[str, str] = _load_prefs()
+
+
+def _save_prefs():
+    tmp = PREFS_PATH + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(_prefs, f, ensure_ascii=False)
+        os.replace(tmp, PREFS_PATH)  # 저장 도중 꺼져도 파일이 깨지지 않게
+    except OSError:
+        log.exception("기본 언어 파일 저장 실패")
+
+
+def _user_lang(interaction: discord.Interaction) -> str:
+    """저장해 둔 기본 언어가 있으면 그것, 없으면 디스코드 앱 언어."""
+    return _prefs.get(str(interaction.user.id)) or lang_for_locale(str(interaction.locale))
+
+
+def _remember_lang(interaction: discord.Interaction, lang: str):
+    user_id = str(interaction.user.id)
+    if lang == lang_for_locale(str(interaction.locale)):
+        changed = _prefs.pop(user_id, None) is not None  # 디스코드 앱 언어와 같으면 따로 저장할 필요 없음
+    else:
+        changed = _prefs.get(user_id) != lang
+        _prefs[user_id] = lang
+    if changed:
+        _save_prefs()
+
+
 # ── 번역 공통 ────────────────────────────────────────────────
 
 def _message_text(message: discord.Message) -> str:
@@ -126,6 +174,7 @@ class LanguageSelect(discord.ui.Select):
 
     async def callback(self, interaction: discord.Interaction):
         lang = self.values[0]
+        _remember_lang(interaction, lang)
         for option in self.options:
             option.default = option.value == lang
         try:
@@ -261,13 +310,13 @@ async def on_interaction(interaction: discord.Interaction):
         except discord.NotFound:
             await interaction.response.send_message("원문 메시지가 삭제됐어요.", ephemeral=True)
             return
-    await _send_private_translation(interaction, message, lang_for_locale(str(interaction.locale)))
+    await _send_private_translation(interaction, message, _user_lang(interaction))
 
 
 # ── 우클릭 → 앱 → 번역 ───────────────────────────────────────
 
 async def translate_menu(interaction: discord.Interaction, message: discord.Message):
-    await _send_private_translation(interaction, message, lang_for_locale(str(interaction.locale)))
+    await _send_private_translation(interaction, message, _user_lang(interaction))
 
 
 @client.event
